@@ -4,7 +4,7 @@
 # no package manager, no OpenSSL; TLS is rustls). Base images are pinned by
 # digest and bumped by Dependabot.
 
-FROM rust:1-trixie@sha256:a089a104fd16213868771886c1975112d67643045402da01cdce676090f1bd44 AS build
+FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 ARG CARGO_AUDITABLE_VERSION=0.7.8
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS binary
 COPY --from=build /out/bin/guaramq /guaramq
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 # base-nossl has glibc but not libgcc_s, which Rust needs for unwinding.
 COPY --from=build /out/lib/ /usr/lib/
 COPY --from=build /out/bin/guaramq /usr/local/bin/guaramq
