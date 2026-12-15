@@ -218,6 +218,12 @@
 
 <p><strong>Each round processes at most 4 segments per broker</strong> (per Raft group in Multi-Raft), across all exchanges. A recompression and an upload count separately. With the defaults (64 MiB segments, 30 s rounds), uploads keep up with about 8 MiB/s of new log, and about half that with a cold codec, since each segment costs two steps. A broker that writes faster piles up closed segments on local disk, so lower <code>--cold-compaction-interval-ms</code> for it.</p>
 <p><strong><code>--cold-compaction-interval-ms 0</code> turns the whole round off</strong>: no recompression and no uploads. With S3 configured, segments then stay local.</p>
+<p><strong>Any S3-compatible storage works</strong>: the client signs with AWS Signature V4 and uses path-style URLs (<code>&lt;endpoint&gt;/&lt;bucket&gt;/&lt;key&gt;</code>), so AWS S3, MinIO, Cloudflare R2 and other stores that accept both work. At startup the broker checks that the bucket exists and creates it only if it is missing, so a key with object permissions only is enough for a bucket created beforehand. For Google Cloud Storage, use its XML API with an HMAC key:</p>
+<div class="hl"><pre><span></span><code>guaramq<span class="w"> </span>--s3-endpoint<span class="w"> </span>https://storage.googleapis.com<span class="w"> </span>--s3-region<span class="w"> </span>auto<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--s3-bucket<span class="w"> </span>my-bucket<span class="w"> </span>--s3-access-key<span class="w"> </span>GOOG1E...<span class="w"> </span>--s3-secret-key<span class="w"> </span>...
+</code></pre></div>
+
+<p>Create the bucket beforehand and give the HMAC key's service account <code>roles/storage.objectAdmin</code> on it. An organization policy <code>constraints/storage.restrictAuthTypes</code> can block HMAC keys.</p>
 <h3 id="reading-tiered-history">Reading tiered history<a class="anchor" href="#reading-tiered-history" title="Permanent link">#</a></h3>
 <p>Queue delivery, <code>x-replay-from</code>, aggregate reads and the console read events by offset. In a tiered segment, a read never writes the segment back as a <code>.log</code> file. Whatever is read, local disk holds the newest <code>--tiering-keep-local-segments</code> segments plus the cold cache below, at most <code>--tiering-cache-bytes</code>. Instead, it takes one of two paths, depending on its size:</p>
 <table>

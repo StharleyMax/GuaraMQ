@@ -102,6 +102,15 @@ data/exchanges/orders/segments/
 
 **`--cold-compaction-interval-ms 0` desliga a rodada inteira**: sem recompressão e sem uploads. Com o S3 configurado, os segmentos ficam então locais.
 
+**Qualquer storage compatível com S3 funciona**: o cliente assina com AWS Signature V4 e usa URLs path-style (`<endpoint>/<bucket>/<chave>`), então AWS S3, MinIO, Cloudflare R2 e outros storages que aceitam os dois funcionam. Na inicialização, o broker confere se o bucket existe e só o cria se ele estiver faltando, então uma chave com permissão apenas nos objetos basta para um bucket criado antes. Para o Google Cloud Storage, use a API XML dele com uma chave HMAC:
+
+```bash
+guaramq --s3-endpoint https://storage.googleapis.com --s3-region auto \
+  --s3-bucket meu-bucket --s3-access-key GOOG1E... --s3-secret-key ...
+```
+
+Crie o bucket antes e dê à service account da chave HMAC o papel `roles/storage.objectAdmin` nele. Uma política de organização `constraints/storage.restrictAuthTypes` pode bloquear chaves HMAC.
+
 ### Lendo o histórico no S3 {#reading-tiered-history}
 
 A entrega das filas, `x-replay-from`, as leituras de agregado e o console leem eventos por offset. Num segmento que está no S3, uma leitura nunca grava o segmento de volta como arquivo `.log`. Seja qual for a leitura, o disco local guarda os `--tiering-keep-local-segments` segmentos mais novos mais o cache frio abaixo, no máximo `--tiering-cache-bytes`. Em vez disso, a leitura segue um de dois caminhos, conforme o tamanho:
