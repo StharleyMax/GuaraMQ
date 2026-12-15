@@ -29,7 +29,7 @@
 pub mod broker;
 pub mod http;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
