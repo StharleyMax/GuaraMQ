@@ -1,0 +1,30 @@
+# Fork-only: publishes the image of a `deploy/*` branch (v0.2.0 plus fixes not
+# released upstream yet) after the whole CI, tagged `0.2.0-prune-<sha>`.
+name: Fork image
+
+on:
+  push:
+    branches: ["deploy/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+  image:
+    name: Image
+    needs: ci
+    uses: ./.github/workflows/image.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      push: true

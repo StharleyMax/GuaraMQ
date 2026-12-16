@@ -169,6 +169,7 @@ jobs:
             type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
             type=edge,branch=main
             type=sha,prefix=sha-,format=short,enable={{is_default_branch}}
+            type=raw,value=0.2.0-prune-{{sha}},enable=${{ startsWith(github.ref, 'refs/heads/deploy/') }}
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
