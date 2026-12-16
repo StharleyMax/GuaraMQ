@@ -101,6 +101,15 @@ data/exchanges/orders/segments/
 
 **`--cold-compaction-interval-ms 0` turns the whole round off**: no recompression and no uploads. With S3 configured, segments then stay local.
 
+**Any S3-compatible storage works**: the client signs with AWS Signature V4 and uses path-style URLs (`<endpoint>/<bucket>/<key>`), so AWS S3, MinIO, Cloudflare R2 and other stores that accept both work. At startup the broker checks that the bucket exists and creates it only if it is missing, so a key with object permissions only is enough for a bucket created beforehand. For Google Cloud Storage, use its XML API with an HMAC key:
+
+```bash
+guaramq --s3-endpoint https://storage.googleapis.com --s3-region auto \
+  --s3-bucket my-bucket --s3-access-key GOOG1E... --s3-secret-key ...
+```
+
+Create the bucket beforehand and give the HMAC key's service account `roles/storage.objectAdmin` on it. An organization policy `constraints/storage.restrictAuthTypes` can block HMAC keys.
+
 ### Reading tiered history
 
 Queue delivery, `x-replay-from`, aggregate reads and the console read events by offset. In a tiered segment, a read never writes the segment back as a `.log` file. Whatever is read, local disk holds the newest `--tiering-keep-local-segments` segments plus the cold cache below, at most `--tiering-cache-bytes`. Instead, it takes one of two paths, depending on its size:

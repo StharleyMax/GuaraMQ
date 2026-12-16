@@ -2,9 +2,11 @@
 //! for segment tiering. It speaks HTTP/1.1 directly so it can run inside the
 //! blocking segment manager, over plain TCP (`http://`, e.g. MinIO in the
 //! same network) or TLS (`https://`, AWS S3 and others; servers verified
-//! against `--s3-ca-file` or the system CA bundle).
+//! against `--s3-ca-file` or the system CA bundle). Google Cloud Storage
+//! works through its XML API with an HMAC key (`https://storage.googleapis.com`,
+//! region `auto`).
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -128,6 +130,97 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
+fn bad_response(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad S3 response: {what}"))
+}
+
+/// Parses an HTTP/1.1 response from a connection the server closes after it.
+/// The body follows `Content-Length`, `Transfer-Encoding: chunked` or, with
+/// neither, the end of the connection; `HEAD` responses have none.
+fn read_response(mut r: impl BufRead, head: bool) -> std::io::Result<Response> {
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let status: u16 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| bad_response(line.trim_end()))?;
+    let mut headers = BTreeMap::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Err(bad_response("headers cut short"));
+        }
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    // Google Cloud Storage returns user metadata as `x-goog-meta-*`, also
+    // for objects uploaded with `x-amz-meta-*`: expose both spellings, so
+    // callers only look for the S3 one.
+    let goog: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|(k, v)| Some((format!("x-amz-meta-{}", k.strip_prefix("x-goog-meta-")?), v.clone())))
+        .collect();
+    for (k, v) in goog {
+        headers.entry(k).or_insert(v);
+    }
+    let mut body = Vec::new();
+    let chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().split(',').any(|e| e.trim() == "chunked"));
+    let has_body = !(head || status == 204 || status == 304);
+    if !has_body {
+        // No body, whatever the headers say.
+    } else if chunked {
+        read_chunked(&mut r, &mut body)?;
+    } else if let Some(n) = headers.get("content-length") {
+        let n: usize = n.parse().map_err(|_| bad_response("content-length"))?;
+        body.resize(n, 0);
+        r.read_exact(&mut body)?;
+    } else {
+        r.read_to_end(&mut body)?;
+    }
+    Ok(Response { status, headers, body })
+}
+
+/// Decodes a `Transfer-Encoding: chunked` body into `body` (RFC 9112 §7.1):
+/// hex sizes with optional `;extensions`, a zero-size last chunk and
+/// trailer fields, which are skipped.
+fn read_chunked(r: &mut impl BufRead, body: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 {
+            return Err(bad_response("chunked body cut short"));
+        }
+        let size = line.trim_end().split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(size, 16).map_err(|_| bad_response("chunk size"))?;
+        if n == 0 {
+            break;
+        }
+        let at = body.len();
+        body.resize(at + n, 0);
+        r.read_exact(&mut body[at..])?;
+        let mut crlf = [0u8; 2];
+        r.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(bad_response("chunk not followed by CRLF"));
+        }
+    }
+    // Trailer fields, up to the empty line that ends the message.
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+            return Ok(());
+        }
+    }
+}
+
 trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}
 
@@ -215,54 +308,33 @@ impl S3Client {
         ));
         s.write_all(req.as_bytes())?;
         s.write_all(body)?;
-        let mut r = BufReader::new(s);
-        let mut line = String::new();
-        r.read_line(&mut line)?;
-        let status: u16 = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| std::io::Error::other(format!("bad S3 response: {line}")))?;
-        let mut resp_headers = BTreeMap::new();
-        loop {
-            line.clear();
-            r.read_line(&mut line)?;
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = l.split_once(':') {
-                resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-        let mut body = Vec::new();
-        if method != "HEAD" {
-            match resp_headers
-                .get("content-length")
-                .and_then(|v| v.parse::<usize>().ok())
-            {
-                Some(n) => {
-                    body.resize(n, 0);
-                    r.read_exact(&mut body)?;
-                }
-                None => {
-                    r.read_to_end(&mut body)?;
-                }
-            }
-        }
-        Ok(Response {
-            status,
-            headers: resp_headers,
-            body,
-        })
+        read_response(BufReader::new(s), method == "HEAD")
     }
 
+    /// Makes sure the bucket exists. It is looked up first (`HEAD`) and only
+    /// created when missing: creating needs bucket-level rights that a
+    /// tiering key often lacks (on Google Cloud Storage an HMAC key with
+    /// object roles only cannot create buckets, nor create one without a
+    /// project), and a bucket that exists needs no such rights.
     pub fn ensure_bucket(&self) -> std::io::Result<()> {
+        let r = self.request("HEAD", "", b"", &[])?;
+        match r.status {
+            200 => return Ok(()),
+            404 => {}
+            s => {
+                return Err(std::io::Error::other(format!(
+                    "bucket {}: HTTP {s} (check the credentials and their bucket permissions)",
+                    self.cfg.bucket
+                )))
+            }
+        }
         let r = self.request("PUT", "", b"", &[])?;
         match r.status {
+            // 409: created by someone else in the meantime.
             200 | 409 => Ok(()),
             s => Err(std::io::Error::other(format!(
-                "create bucket: HTTP {s} {}",
+                "create bucket {}: HTTP {s} {}",
+                self.cfg.bucket,
                 String::from_utf8_lossy(&r.body)
             ))),
         }
@@ -448,6 +520,116 @@ mod tests {
         );
         assert!(bad.get("x/seg.log").is_err());
         assert!(S3Config::new("ftp://x", "b", "r", "a", "s").is_err());
+    }
+
+    /// Plain-HTTP fake server: answers request `i` with `responses[i]` and
+    /// records each one as `"METHOD /path"`.
+    fn scripted_s3(responses: Vec<&'static str>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (tcp, resp) in listener.incoming().flatten().zip(responses) {
+                let mut r = BufReader::new(&tcp);
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let mut parts = line.split_whitespace();
+                log.lock().unwrap().push(format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")));
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                let _ = (&tcp).write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    fn client(url: &str) -> S3Client {
+        S3Client::new(S3Config::new(url, "b", "auto", "k", "s").unwrap())
+    }
+
+    const OK_EMPTY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    #[test]
+    fn ensure_bucket_does_not_create_an_existing_bucket() {
+        let (url, seen) = scripted_s3(vec![OK_EMPTY]);
+        client(&url).ensure_bucket().unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["HEAD /b"]);
+    }
+
+    #[test]
+    fn ensure_bucket_creates_a_missing_bucket() {
+        let (url, seen) = scripted_s3(vec![
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            OK_EMPTY,
+        ]);
+        client(&url).ensure_bucket().unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["HEAD /b", "PUT /b"]);
+        // Created concurrently by someone else: still fine.
+        let (url, _) = scripted_s3(vec![
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            "HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        ]);
+        client(&url).ensure_bucket().unwrap();
+    }
+
+    #[test]
+    fn ensure_bucket_without_bucket_rights_does_not_try_to_create() {
+        let (url, seen) = scripted_s3(vec!["HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"]);
+        let e = client(&url).ensure_bucket().unwrap_err();
+        assert!(e.to_string().contains("HTTP 403"), "{e}");
+        assert_eq!(*seen.lock().unwrap(), ["HEAD /b"]);
+    }
+
+    #[test]
+    fn chunked_bodies_are_decoded() {
+        let (url, _) = scripted_s3(vec![
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n3\r\nhel\r\n2;ext=1\r\nlo\r\n0\r\nx-trailer: t\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nconnection: close\r\n\r\n3\r\nell\r\n0\r\n\r\n",
+        ]);
+        let c = client(&url);
+        assert_eq!(c.get("x/seg.log").unwrap().unwrap(), b"hello");
+        assert_eq!(c.get_range("x/seg.log", 1, 4).unwrap().unwrap(), b"ell");
+    }
+
+    #[test]
+    fn google_metadata_headers_are_also_exposed_as_s3_ones() {
+        let (url, _) = scripted_s3(vec![
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nx-goog-meta-crc32: 9\r\nconnection: close\r\n\r\n",
+        ]);
+        let (len, h) = client(&url).head("x/seg.log").unwrap().unwrap();
+        assert_eq!((len, h.get("x-amz-meta-crc32").map(String::as_str)), (5, Some("9")));
+        assert_eq!(h.get("x-goog-meta-crc32").map(String::as_str), Some("9"));
+    }
+
+    #[test]
+    fn response_parsing_edge_cases() {
+        let parse = |raw: &[u8], head| read_response(std::io::Cursor::new(raw.to_vec()), head);
+        // An S3 header wins over the Google one when both come back.
+        let r = parse(b"HTTP/1.1 200 OK\r\nx-amz-meta-crc32: 1\r\nx-goog-meta-crc32: 2\r\ncontent-length: 0\r\n\r\n", true).unwrap();
+        assert_eq!(r.headers["x-amz-meta-crc32"], "1");
+        // HEAD and 204 have no body, whatever the headers say.
+        assert!(parse(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", true).unwrap().body.is_empty());
+        assert!(parse(b"HTTP/1.1 204 No Content\r\ntransfer-encoding: chunked\r\n\r\n", false).unwrap().body.is_empty());
+        // Without a length, the body runs to the end of the connection.
+        assert_eq!(parse(b"HTTP/1.1 500 Internal\r\n\r\noops", false).unwrap().body, b"oops");
+        // Truncated or malformed messages are errors, never silently short bodies.
+        assert!(parse(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhel", false).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello", false).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n", false).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhello", false).is_err());
+        assert!(parse(b"HTTP/1.1 200 OK\r\ncontent-", false).is_err());
+        assert!(parse(b"garbage\r\n\r\n", false).is_err());
     }
 
     #[test]
