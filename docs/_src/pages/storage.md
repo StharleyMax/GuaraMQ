@@ -149,7 +149,7 @@ A replay of a large history reads as fast as the machine allows. Without limits,
 
 | Lane | What runs there | Size |
 |---|---|---|
-| Writes | Appends and fsyncs of the log, the queue WAL and the Raft log, snapshots, truncation | Dedicated threads, started on demand, at most `--io-write-threads` (512). Never shared with reads |
+| Writes | Appends and fsyncs of the log and the queue WAL, snapshots, truncation (the shared Raft log has its own writer thread) | Dedicated threads, started on demand, at most `--io-write-threads` (512). Never shared with reads |
 | Tail reads | Reads in the active segment or the newest closed one: deliveries of a queue that keeps up, idempotency lookups on the publish path, aggregate reads of 16 events or fewer | `--io-tail-reads` (128) reads at the same time |
 | Historical reads | Everything older: `x-replay-from` replays and their deliveries, backlog of a queue that fell behind, tiered segments (S3 downloads included), larger aggregate reads, the cold compaction round | `--io-historical-reads` (one per 4 CPUs, at least 1) reads at the same time |
 

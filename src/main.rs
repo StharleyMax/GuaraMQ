@@ -800,7 +800,6 @@ async fn run_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         ),
         pre_vote: cfg.raft_pre_vote,
         snapshot_every: cfg.raft_snapshot_every,
-        log_cache_bytes: 32 * 1024 * 1024,
     };
     let raft = raft_node::start(&settings, &cfg.data_dir, local.clone(), blocked.clone()).await?;
     let rpc = TcpListener::bind(&cfg.raft_addr)
@@ -1049,7 +1048,8 @@ async fn run_multi_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         return Err(format!("raft node {me} is not in --raft-peers"));
     }
     let groups = cfg.raft_groups;
-    // One memory budget for the node, split among its groups.
+    // One memory budget for the node, split among its groups (the page
+    // cache of their local KV stores; the Raft log is the shared WAL).
     let budget = cfg.raft_cache_budget_mb.max(groups as usize * 4) * 1024 * 1024;
     let per_group = budget / groups as usize;
     let book = guaramq::cluster::membership::new_book(&peers);
@@ -1064,7 +1064,6 @@ async fn run_multi_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         ),
         pre_vote: cfg.raft_pre_vote,
         snapshot_every: cfg.raft_snapshot_every,
-        log_cache_bytes: per_group / 4,
     };
     let disk = DiskGuard::new(&cfg.data_dir, cfg.disk_circuit_breaker_pct);
     disk.check_now();
@@ -1099,7 +1098,7 @@ async fn run_multi_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         move |dir, _group| {
             let mut c = base_cfg.clone();
             c.data_dir = dir.to_path_buf();
-            let stores = local_stores_with_cache(&c, &mode, per_group * 3 / 4)?;
+            let stores = local_stores_with_cache(&c, &mode, per_group)?;
             if compaction > 0 {
                 guaramq::storage::cold_compactor::spawn(
                     stores.events.clone(),

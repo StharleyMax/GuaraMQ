@@ -366,3 +366,77 @@ def test_lagging_node_catches_up_by_reference_and_serves_everything():
         conn.close()
     finally:
         c.close()
+
+
+def metric(node, name):
+    _, text = node.http("/metrics")
+    for line in text.splitlines():
+        if line.startswith(name + " "):
+            return float(line.split()[1])
+    raise AssertionError(f"{name} not in /metrics")
+
+
+def test_shared_raft_log_batches_groups_and_survives_a_full_crash():
+    """Every group of a node appends to one shared Raft log, flushed once per
+    round for all of them. Six groups under load share their flushes; after
+    the whole cluster is killed mid-round, every confirmed event is back, in
+    order, and no group holds another group's events."""
+    groups = 6
+    c = MultiCluster(3, groups=groups)
+    try:
+        c.leaders()
+        entry = c.nodes[0]
+        tags = {g: c.tag_for(entry, g) for g in range(groups)}
+        conn = connect_retry(entry)
+        ch = conn.channel()
+        for t in tags.values():
+            declare_group(ch, t)
+        conn.close()
+        for n in c.nodes:
+            assert os.path.isdir(os.path.join(n.data_dir, "raft-wal")), "one Raft log per node"
+
+        confirmed = {g: 0 for g in tags}
+        stop = threading.Event()
+
+        def producer(g, t):
+            try:
+                cn = connect_retry(entry)
+                chn = cn.channel()
+                chn.confirm_delivery()
+                v = 0
+                while not stop.is_set():
+                    publish(chn, f"{{{t}}}.log", "k", f"g{g}-{v + 1}".encode(), agg=f"a{g}", expected=v)
+                    v += 1
+                    confirmed[g] = v
+            except Exception:
+                pass  # the crash cuts the connection: `confirmed` holds the last confirm
+
+        threads = [threading.Thread(target=producer, args=(g, t)) for g, t in tags.items()]
+        for th in threads:
+            th.start()
+        time.sleep(3)
+        counts = {n.raft_id: (metric(n, "broker_raft_wal_fsyncs_total"), metric(n, "broker_raft_wal_appends_total")) for n in c.nodes}
+        for n in c.nodes:
+            n.kill(signal.SIGKILL)
+        stop.set()
+        for th in threads:
+            th.join(timeout=30)
+        assert all(confirmed.values()), confirmed
+        for node, (fsyncs, appends) in counts.items():
+            assert appends > 0 and fsyncs < appends, f"node {node}: {fsyncs} flushes for {appends} appends"
+
+        for n in c.nodes:
+            n.start()
+        c.leaders(timeout=60)
+        conn = connect_retry(entry)
+        ch = conn.channel()
+        for g, t in tags.items():
+            got = drain(ch, f"{{{t}}}.q", confirmed[g] + 1, timeout=4)
+            versions = [int(m[1].headers["x-event-version"]) for m in got]
+            # At most one publish per producer was in flight at the crash.
+            assert confirmed[g] <= len(versions) <= confirmed[g] + 1, f"group {g}: {len(versions)} vs {confirmed[g]} confirmed"
+            assert versions == list(range(1, len(versions) + 1)), f"group {g}: no loss, no duplicate, in order"
+            assert all(m[2] == f"g{g}-{v}".encode() for m, v in zip(got, versions)), f"group {g} holds another group's events"
+        conn.close()
+    finally:
+        c.close()

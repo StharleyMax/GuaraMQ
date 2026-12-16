@@ -1,4 +1,4 @@
-<!-- source: a06629696ded -->
+<!-- source: 4cb9da11e395 -->
 # Diretório de dados e volumes {#data-directory-and-volumes}
 
 Tudo o que o GuaraMQ guarda fica em um diretório: `--data-dir`, que é `/data` na imagem. Perca-o e você perde os dados do broker. Por isso, num contêiner, `/data` precisa ser um volume.
@@ -12,7 +12,8 @@ Tudo o que o GuaraMQ guarda fica em um diretório: `--data-dir`, que é `/data` 
 ├── queues/                           queue state: pointers, acks, consumer group positions
 ├── kv/                               exchanges on the embedded_kv backend
 ├── cluster/                          topology (exchanges, queues, bindings) and epochs
-├── raft/                             Raft log and state machine (raft mode)
+├── raft/                             Raft state machine, and the Raft log in raft/wal (raft mode)
+├── raft-wal/                         Raft log shared by every group (Multi-Raft)
 └── groups/<n>/                       one of the above per Raft group (Multi-Raft)
 ```
 

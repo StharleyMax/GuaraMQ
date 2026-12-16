@@ -1,4 +1,4 @@
-<!-- source: 93ffbc89b164 -->
+<!-- source: 497a248cf1a0 -->
 # Multi-Raft {#multi-raft}
 
 Com um grupo Raft, um nó (o líder) faz toda a escrita. O Multi-Raft divide os dados em N grupos, cada um um shard completo (topologia, logs, estado das filas) com o próprio líder, e espalha os líderes entre os nós.
@@ -36,6 +36,7 @@ Perder a liderança de um grupo isola (fencing) só o broker daquele grupo: o n�
 
 - Os líderes são rebalanceados a cada `--raft-balance-interval-ms` (3 s), só para nós que estão em dia.
 - A memória é limitada por `--raft-cache-budget-mb` (dividido entre os grupos) e `--raft-event-cache-mb`.
+- Todos os grupos de um nó dividem um único log do Raft (`raft-wal/` no diretório de dados). Cada fsync cobre o que todos os grupos têm pendente, então mais grupos não significam mais fsyncs disputando o disco.
 - `POST /admin/groups/{g}/transfer-leader/{node}` move um líder manualmente.
 
 ## Réplicas parciais {#partial-replicas}

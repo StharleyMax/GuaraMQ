@@ -155,8 +155,8 @@ data/exchanges/{exchange}/
   deliveries never touch the disk; a reset bumps the generation, so reused offsets never meet an
   old batch. On-disk, Raft and backup formats are unchanged (`payload_serde` encodes `Bytes`
   exactly like the former `Vec<u8>`).
-- **I/O lanes** (`storage::io_lanes`): writes of the log, the queue WAL and the Raft log run on
-  dedicated threads (`--io-write-threads`), never queued behind reads on tokio's blocking pool.
+- **I/O lanes** (`storage::io_lanes`): writes of the log and the queue WAL run on
+  dedicated threads (the shared Raft log has its own writer thread, §7) (`--io-write-threads`), never queued behind reads on tokio's blocking pool.
   Reads take a FIFO semaphore permit first: the *tail* lane (active or newest closed segment,
   point lookups) is large, the *historical* lane (replays, lagging backlogs, tiered segments,
   cold compaction) small, one read per 4 CPUs by default. A permit covers one storage call and
@@ -341,6 +341,32 @@ that peer for the next 30 s before probing again. The server answers in the requ
 Postcard is not self-describing: enum variants are added at the end only, and any other change
 to a replicated type needs a new format version.
 
+**One Raft log per node, one `fdatasync` per round for every group** (`cluster/raft_wal.rs`).
+Every group appends its entries, truncations, purges, votes and committed ids to one sequential
+log; a single writer thread takes whatever every group has pending, writes it with one `pwrite`
+and flushes it with one `fdatasync`, and only then signals each group's `IOFlushed` (group commit
+across Raft groups). A node with six groups runs one flush stream instead of six competing ones.
+
+- **Records**: `len`, `crc32`, `kind`, `group`, `incarnation`, `index`, payload (the entry in the
+  binary format above). `append` returns once the entries are in the group's in-memory index
+  (readable, as openraft requires); `save_vote` waits for the flush; `save_committed`, truncations
+  and purges ride along with the next round, which is enough: they reach the file in order, before
+  any later entry whose flush is acknowledged.
+- **Per-group state** is an in-memory index (log index → entry bytes not written yet, or their
+  segment and offset) plus vote, committed and purged. Opening replays every segment in order; a
+  torn record at the end of the last segment (a crash mid-write, never acknowledged) is cut off,
+  and a bad record anywhere else is corruption and stops the node.
+- **Segments** roll at 64 MiB. A new segment starts with a `State` record per group restating its
+  vote, committed and purged ids, so an older segment matters only for the entries it holds; it
+  is deleted once every group has purged (or truncated) all of its entries there.
+- **Incarnations**: a resync wipes the group's `raft/` directory, including `wal.id`, so the
+  group comes back as a new incarnation and never sees its old records, which stop pinning
+  segments as soon as the new incarnation registers.
+- **Upgrade**: a per-group `log.redb` from an older version is copied into the shared log once
+  (after a reset record, so a crash repeats it), then replaced by a guard file that is not a redb
+  database: an older binary started on that data fails instead of running with an empty log and
+  forgetting its vote. Single-group mode uses the same log (`raft/wal`), with one group.
+
 ---
 
 ## 8. Multi-Raft
@@ -354,14 +380,16 @@ to a replicated type needs a new format version.
   │ g0: LEADER Broker  │    │ g0: follower       │    │ g0: follower       │
   │ g1: follower       │    │ g1: LEADER Broker  │    │ g1: follower       │
   │ g2: follower       │    │ g2: follower       │    │ g2: LEADER Broker  │
+  │ raft-wal (shared)  │    │ raft-wal (shared)  │    │ raft-wal (shared)  │
   │ groups/{g}/raft    │    │ groups/{g}/raft    │    │ groups/{g}/raft    │
   │ groups/{g}/stores  │    │ groups/{g}/stores  │    │ groups/{g}/stores  │
   └─────────┬──────────┘    └─────────┬──────────┘    └─────────┬──────────┘
             └──────── raft port: AppendEntries/Vote per group + broker bus ─┘
 ```
 
-Each Raft group is a **complete GuaraMQ shard**: its own Raft log, state machine, topology,
-exchange logs and queue state, in its own directory. By default every node replicates every
+Each Raft group is a **complete GuaraMQ shard**: its own Raft log (a stream in the node's shared
+log, `raft-wal/`, §7), state machine, topology, exchange logs and queue state, in its own
+directory. By default every node replicates every
 group (`--raft-replicas R` creates each group on R nodes instead, see §8.10); each group has its
 own leader, and leaders are spread over the nodes, so the write work (actors,
 fsync coordination, replication) is shared instead of concentrated on one node.
@@ -451,7 +479,7 @@ floors carried by the manifest.
 
 | Consumer | Bound |
 |---|---|
-| Local connector page caches (KV + Raft log) | `--raft-cache-budget-mb` per node, split among groups |
+| Local connector page caches (KV) | `--raft-cache-budget-mb` per node, split among groups |
 | Aggregate index | 32 MiB page cache per exchange log |
 | Remote delivery payloads | `--raft-event-cache-mb` |
 | Snapshot | manifest only |
@@ -625,8 +653,9 @@ What the numbers say:
   scaler endpoint on every node.
 - **Exclusive queues** do not survive a leader change of their group (as in RabbitMQ when the
   owning node fails).
-- **No downgrade after a binary Raft log.** Once a node writes postcard entries (§7), an older
-  binary cannot read its Raft log; roll back by resyncing that node from the others.
+- **No downgrade after the shared Raft log.** Once a node runs a version with the shared log (§7),
+  an older binary refuses to start on its data (its per-group `log.redb` is replaced by a guard);
+  roll back by resyncing that node from the others.
 
 ---
 

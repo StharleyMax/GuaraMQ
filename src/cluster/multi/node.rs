@@ -107,6 +107,9 @@ pub async fn start(
     let groups_map: Groups = Default::default();
     let stores_map: raft_node::GroupStores = Default::default();
     let mut slots = Vec::new();
+    // One Raft log for every group of the node: one flush per round.
+    let wal = crate::cluster::raft_wal::RaftWal::open(&s.data_dir.join("raft-wal"))
+        .map_err(|e| format!("shared raft log: {e}"))?;
     for g in 0..s.groups {
         let dir = s.data_dir.join("groups").join(g.to_string());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -114,7 +117,7 @@ pub async fn start(
             resynced.insert(g);
         }
         let stores = make_stores(&dir, g)?;
-        let raft = raft_node::start_group(&s.raft, g, &dir, stores.clone(), blocked.clone()).await?;
+        let raft = raft_node::start_group(&s.raft, g, &dir, stores.clone(), blocked.clone(), &wal).await?;
         groups_map.write().unwrap().insert(g, raft.clone());
         stores_map.write().unwrap().insert(g, stores.clone());
         slots.push(Arc::new(GroupSlot {

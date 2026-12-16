@@ -11,7 +11,8 @@ Everything GuaraMQ stores lives in one directory: `--data-dir`, which is `/data`
 ├── queues/                           queue state: pointers, acks, consumer group positions
 ├── kv/                               exchanges on the embedded_kv backend
 ├── cluster/                          topology (exchanges, queues, bindings) and epochs
-├── raft/                             Raft log and state machine (raft mode)
+├── raft/                             Raft state machine, and the Raft log in raft/wal (raft mode)
+├── raft-wal/                         Raft log shared by every group (Multi-Raft)
 └── groups/<n>/                       one of the above per Raft group (Multi-Raft)
 ```
 

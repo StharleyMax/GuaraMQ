@@ -10,6 +10,7 @@
 //! and the inter-node broker bus (`BusHello`, see `cluster::multi::bus`).
 
 use super::raft_storage::{EventFetcher, LocalStores, RaftLog, StoreStateMachine};
+use super::raft_wal::RaftWal;
 use crate::storage::traits::{
     AggregateSnapshot, ExchangeStorageOptions, NewEvent, QueueStateChange, StorageError,
     TopologySnapshot,
@@ -769,28 +770,29 @@ pub struct RaftSettings {
     /// `raft_pre_vote` (mandatory: true).
     pub pre_vote: bool,
     pub snapshot_every: u64,
-    /// Page cache of each group's Raft log (Multi-Raft divides a budget).
-    pub log_cache_bytes: usize,
 }
 
-/// Starts the Raft instance over this node's local connectors.
+/// Starts the Raft instance over this node's local connectors. Its Raft
+/// log is in `data_dir/raft/wal` (a shared log with a single group).
 pub async fn start(
     settings: &RaftSettings,
     data_dir: &Path,
     stores: LocalStores,
     blocked: Blocked,
 ) -> Result<GuaraRaft, String> {
-    start_group(settings, 0, data_dir, stores, blocked).await
+    let wal = RaftWal::open(&data_dir.join("raft").join("wal")).map_err(|e| format!("raft log: {e}"))?;
+    start_group(settings, 0, data_dir, stores, blocked, &wal).await
 }
 
-/// Starts the Raft instance of one group (its log and state machine live in
-/// `data_dir/raft`).
+/// Starts the Raft instance of one group: its state machine lives in
+/// `data_dir/raft`, its Raft log in the node's shared `wal`.
 pub async fn start_group(
     settings: &RaftSettings,
     group: GroupId,
     data_dir: &Path,
     stores: LocalStores,
     blocked: Blocked,
+    wal: &RaftWal,
 ) -> Result<GuaraRaft, String> {
     let config = Config {
         cluster_name: format!("guaramq-g{group}"),
@@ -803,8 +805,9 @@ pub async fn start_group(
         ..Default::default()
     };
     let config = Arc::new(config.validate().map_err(|e| e.to_string())?);
-    let log = RaftLog::open_with_cache(&data_dir.join("raft"), settings.log_cache_bytes)
-        .map_err(|e| e.to_string())?;
+    let log = RaftLog::open(wal, group as u64, &data_dir.join("raft"))
+        .await
+        .map_err(|e| format!("raft log of group {group}: {e}"))?;
     let fetcher = Arc::new(NetFetcher {
         me: settings.node_id,
         group,
