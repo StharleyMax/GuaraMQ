@@ -1,4 +1,4 @@
-<!-- source: 903c11566ac6 -->
+<!-- source: 889b346ba480 -->
 # Raft {#raft}
 
 Um cluster de 3 ou 5 nós, cada um com o próprio armazenamento local, replicado com Raft. Sem banco de dados externo.
@@ -31,8 +31,8 @@ curl localhost:8081/admin/cluster        # {"leader_node_id": "1", "leader_epoch
 - **As escritas precisam de quórum.** 2 de 3, ou 3 de 5. Sem quórum, as publicações esperam em vez de serem confirmadas e perdidas depois.
 - **Pre-Vote.** Um nó que ficou isolado não consegue atrapalhar um líder saudável quando volta.
 - **Fail-stop ao perder a liderança.** Um líder que perde o seu termo sai (código 75) e volta como seguidor. Deixe o seu supervisor reiniciá-lo.
-- **Um fsync por escrita, no log do Raft.** Cada nó aplica as escritas aos próprios logs de exchange e estado das filas sem esperar o disco, e as torna duráveis num checkpoint a cada segundo. Depois de uma queda, ele reaplica o log do Raft a partir do último checkpoint, então nada confirmado se perde.
-- **Log e RPCs binários, atualizados no lugar.** O log do Raft e as mensagens entre os nós são binários. Um nó novo ainda lê um log gravado por um mais antigo e fala JSON com os peers que ainda não foram atualizados, então você pode atualizar [um nó por vez](releases.html). Voltar para a versão anterior não é possível depois que um nó gravou entradas binárias; faça um [backup](backup.html) antes.
+- **Um fsync por rodada, no log do Raft.** Todos os grupos Raft de um nó gravam num único log compartilhado, e cada fsync torna durável o que todos eles têm pendente. Cada nó aplica as escritas aos próprios logs de exchange e estado das filas sem esperar o disco, e as torna duráveis num checkpoint a cada segundo. Depois de uma queda, ele reaplica o log do Raft a partir do último checkpoint, então nada confirmado se perde.
+- **Log e RPCs binários, atualizados no lugar.** O log do Raft e as mensagens entre os nós são binários. Um nó novo ainda lê um log gravado por um mais antigo e fala JSON com os peers que ainda não foram atualizados, então você pode atualizar [um nó por vez](releases.html). Voltar para a versão anterior não é possível: depois que um nó roda uma versão com o log do Raft compartilhado, um binário mais antigo se recusa a iniciar com os dados dele. Faça um [backup](backup.html) antes.
 - **Seguidores atrasados alcançam por snapshot.** Os snapshots levam um manifesto (topologia, estado das filas, cabeças dos logs), nunca os eventos. O nó atrasado puxa dos outros só os eventos que faltam, em blocos.
 - **A retenção é replicada.** Todas as réplicas apagam o mesmo intervalo.
 

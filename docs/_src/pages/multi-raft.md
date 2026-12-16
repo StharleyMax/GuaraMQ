@@ -35,6 +35,7 @@ Losing the leadership of one group fences only that group's broker: the node kee
 
 - Leaders are rebalanced every `--raft-balance-interval-ms` (3 s), only to nodes that are caught up.
 - Memory is bounded by `--raft-cache-budget-mb` (split among groups) and `--raft-event-cache-mb`.
+- All groups of a node share one Raft log (`raft-wal/` in the data directory). Each fsync covers what every group has pending, so more groups do not mean more fsyncs competing for the disk.
 - `POST /admin/groups/{g}/transfer-leader/{node}` moves a leader by hand.
 
 ## Partial replicas

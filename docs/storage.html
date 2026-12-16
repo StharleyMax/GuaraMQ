@@ -272,7 +272,7 @@
 <tbody>
 <tr>
 <td>Writes</td>
-<td>Appends and fsyncs of the log, the queue WAL and the Raft log, snapshots, truncation</td>
+<td>Appends and fsyncs of the log and the queue WAL, snapshots, truncation (the shared Raft log has its own writer thread)</td>
 <td>Dedicated threads, started on demand, at most <code>--io-write-threads</code> (512). Never shared with reads</td>
 </tr>
 <tr>

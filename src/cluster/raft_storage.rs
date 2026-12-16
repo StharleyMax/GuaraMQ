@@ -1,9 +1,11 @@
 //! Raft storage adapters over the local connectors (Phase 3):
 //!
-//! - [`RaftLog`]: `RaftLogStorage` on redb (`raft/log.redb`), every append
-//!   committed with fsync before `IOFlushed` is signalled. Entries are
-//!   binary ([`super::wire`]); JSON entries written by older versions are
-//!   still read.
+//! - [`RaftLog`]: `RaftLogStorage` of one group in the node's shared Raft
+//!   log ([`super::raft_wal`]): every group of the node appends to one
+//!   write-ahead log, flushed once per batching round for all of them, and
+//!   `IOFlushed` is signalled only after that flush. Entries are binary
+//!   ([`super::wire`]). A `log.redb` written by an older version (JSON or
+//!   binary entries) is migrated into the shared log once.
 //! - [`StoreStateMachine`]: `RaftStateMachine` that applies replicated
 //!   [`Command`]s to this node's own `EventLogStore` / `QueueStateStore` /
 //!   `TopologyStore` (fs_log, embedded_kv...). Application is deterministic and
@@ -19,6 +21,7 @@
 //! first). So the applied index on disk never runs ahead of durable data.
 
 use super::raft_node::{Command, CommandResult, TypeConfig};
+use super::raft_wal::{self, GroupKey, RaftWal};
 use crate::storage::traits::{
     EventLogStore, ExchangeStorageOptions, NewEvent, QueueRecoveredState, QueueStateStore,
     StorageError, StoredEvent, TopologySnapshot, TopologyStore,
@@ -34,7 +37,7 @@ use openraft::{EntryPayload, OptionalSend};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,78 +49,155 @@ const CHECKPOINT_ENTRIES: u64 = 8192;
 /// Time between two checkpoints while entries are being applied, at most.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Tables of the per-group redb log of older versions (migration only).
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("raft_meta");
+
+/// Per-group redb log of older versions, migrated into the shared log.
+const LEGACY_LOG: &str = "log.redb";
+/// Written in place of the migrated `log.redb`. It is not a redb file, so
+/// an older version started on this data refuses to start instead of
+/// running with an empty Raft log (and forgetting its vote).
+const LEGACY_GUARD: &[u8] = b"GUARAMQ-RAFT-WAL\nThis group's Raft log lives in the node's shared Raft log.\nGuaraMQ versions older than the shared Raft log cannot read it.\n";
+/// Incarnation of the group in the shared log (new after a resync wipe).
+const INCARNATION: &str = "wal.id";
+/// Entries per submission while migrating a legacy log.
+const MIGRATE_CHUNK: usize = 1024;
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// Raft log on redb.
-#[derive(Clone)]
-pub struct RaftLog {
-    db: Arc<Database>,
+/// The group's incarnation, created on first use. A resync wipes the
+/// group's `raft` directory, so the group comes back as a new incarnation
+/// and never sees its old records in the shared log.
+fn incarnation(dir: &Path) -> io::Result<u64> {
+    let path = dir.join(INCARNATION);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s.trim().parse().map_err(|e| io_err(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let id = (now.as_nanos() as u64) ^ ((std::process::id() as u64) << 40);
+            write_durably(&path, id.to_string().as_bytes())?;
+            Ok(id)
+        }
+        Err(e) => Err(e),
+    }
 }
 
-impl RaftLog {
-    pub fn open(dir: &Path) -> io::Result<Self> {
-        Self::open_with_cache(dir, 32 * 1024 * 1024)
-    }
-
-    pub fn open_with_cache(dir: &Path, cache_bytes: usize) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let db = Database::builder()
-            .set_cache_size(cache_bytes.max(1024 * 1024))
-            .create(dir.join("log.redb"))
-            .map_err(io_err)?;
-        let tx = db.begin_write().map_err(io_err)?;
-        {
-            tx.open_table(LOG).map_err(io_err)?;
-            tx.open_table(META).map_err(io_err)?;
+/// Whether `path` is [`LEGACY_GUARD`] rather than a redb file.
+fn is_guard(path: &Path) -> io::Result<bool> {
+    const MAGIC: &[u8] = b"GUARAMQ-RAFT-WAL\n";
+    let mut head = [0u8; MAGIC.len()];
+    let mut f = std::fs::File::open(path)?;
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
         }
-        tx.commit().map_err(io_err)?;
-        Ok(Self { db: Arc::new(db) })
     }
+    Ok(head[..n] == *MAGIC)
+}
 
-    fn get_meta<T: for<'de> Deserialize<'de>>(&self, key: &str) -> io::Result<Option<T>> {
-        let tx = self.db.begin_read().map_err(io_err)?;
-        let t = tx.open_table(META).map_err(io_err)?;
-        match t.get(key).map_err(io_err)? {
+/// Contents of a legacy per-group redb log.
+struct LegacyLog {
+    vote: Option<VoteOf<TypeConfig>>,
+    committed: Option<LogIdOf<TypeConfig>>,
+    purged: Option<LogIdOf<TypeConfig>>,
+    /// `(index, binary entry)`: JSON entries are re-encoded.
+    entries: Vec<(u64, Vec<u8>)>,
+}
+
+fn read_legacy(path: &Path) -> io::Result<LegacyLog> {
+    let db = Database::open(path).map_err(io_err)?;
+    let tx = db.begin_read().map_err(io_err)?;
+    let meta = tx.open_table(META).map_err(io_err)?;
+    fn get<T: for<'de> Deserialize<'de>>(t: &impl ReadableTable<&'static str, &'static [u8]>, k: &str) -> io::Result<Option<T>> {
+        match t.get(k).map_err(io_err)? {
             None => Ok(None),
             Some(v) => Ok(Some(serde_json::from_slice(v.value()).map_err(io_err)?)),
         }
     }
+    let vote = get(&meta, "vote")?;
+    let committed = get::<Option<LogIdOf<TypeConfig>>>(&meta, "committed")?.flatten();
+    let purged = get::<Option<LogIdOf<TypeConfig>>>(&meta, "purged")?.flatten();
+    let log = tx.open_table(LOG).map_err(io_err)?;
+    let mut entries = Vec::new();
+    for item in log.iter().map_err(io_err)? {
+        let (k, v) = item.map_err(io_err)?;
+        let e: EntryOf<TypeConfig> = super::wire::decode(v.value())?;
+        entries.push((k.value(), super::wire::encode(&e)?));
+    }
+    Ok(LegacyLog { vote, committed, purged, entries })
+}
 
-    fn put_meta<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
-        let bytes = serde_json::to_vec(value).map_err(io_err)?;
-        let tx = self.db.begin_write().map_err(io_err)?;
-        tx.open_table(META)
-            .map_err(io_err)?
-            .insert(key, bytes.as_slice())
-            .map_err(io_err)?;
-        tx.commit().map_err(io_err)
+/// Raft log of one group, in the node's shared [`RaftWal`].
+#[derive(Clone)]
+pub struct RaftLog {
+    wal: RaftWal,
+    key: GroupKey,
+}
+
+impl RaftLog {
+    /// Opens `group`'s log in `wal`. `dir` is the group's Raft directory:
+    /// it holds the group's incarnation and, from older versions, the
+    /// `log.redb` migrated here.
+    pub async fn open(wal: &RaftWal, group: u64, dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let inc = incarnation(dir)?;
+        wal.register(group, inc);
+        let me = Self { wal: wal.clone(), key: (group, inc) };
+        let legacy = dir.join(LEGACY_LOG);
+        if legacy.exists() && !is_guard(&legacy)? {
+            let entries = me.migrate(&legacy).await?;
+            tracing::info!(group, entries, "raft log migrated from log.redb to the shared Raft log");
+        }
+        // Also on fresh data: an older version must not start on it.
+        if !legacy.exists() || !is_guard(&legacy)? {
+            write_durably(&legacy, LEGACY_GUARD)?;
+        }
+        Ok(me)
     }
 
-    async fn blocking<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&RaftLog) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        let me = self.clone();
-        tokio::task::spawn_blocking(move || f(&me))
-            .await
-            .map_err(io_err)?
+    /// Copies a legacy log into the shared log and waits until it is
+    /// durable. Starts with a reset, so a crash before the guard replaces
+    /// `log.redb` just repeats the migration.
+    async fn migrate(&self, path: &Path) -> io::Result<usize> {
+        let p = path.to_path_buf();
+        let old = tokio::task::spawn_blocking(move || read_legacy(&p)).await.map_err(io_err)??;
+        let key = self.key;
+        self.wal.reset(key)?;
+        if let Some(v) = old.vote {
+            self.wal.save_vote(key, super::wire::encode(&v)?).await?;
+        }
+        if old.committed.is_some() {
+            self.wal.save_committed(key, super::wire::encode(&old.committed)?)?;
+        }
+        if let Some(p) = old.purged {
+            self.wal.purge(key, p.index(), super::wire::encode(&p)?)?;
+        }
+        let n = old.entries.len();
+        let mut entries = old.entries.into_iter().peekable();
+        while entries.peek().is_some() {
+            let chunk: Vec<(u64, Vec<u8>)> = entries.by_ref().take(MIGRATE_CHUNK).collect();
+            // A failed round also fails the flush below.
+            self.wal.append(key, chunk, Box::new(|_| {}))?;
+        }
+        self.wal.flush().await?;
+        Ok(n)
     }
 
-    /// Log writes (append, truncate, purge, vote) run on the dedicated write
-    /// threads, never behind reads on the shared blocking pool.
-    async fn write<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&RaftLog) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        let me = self.clone();
-        crate::storage::io_lanes::write(move || f(&me))
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?
+    async fn load(parts: Vec<raft_wal::Part>) -> io::Result<Vec<Arc<Vec<u8>>>> {
+        if parts.iter().all(raft_wal::Part::is_mem) {
+            raft_wal::load(parts)
+        } else {
+            tokio::task::spawn_blocking(move || raft_wal::load(parts))
+                .await
+                .map_err(io_err)?
+        }
     }
 }
 
@@ -136,24 +216,12 @@ impl RaftLogReader<TypeConfig> for RaftLog {
             std::ops::Bound::Excluded(e) => *e,
             std::ops::Bound::Unbounded => u64::MAX,
         };
-        self.blocking(move |me| {
-            let tx = me.db.begin_read().map_err(io_err)?;
-            let t = tx.open_table(LOG).map_err(io_err)?;
-            let mut out = Vec::new();
-            if start >= end {
-                return Ok(out);
-            }
-            for item in t.range(start..end).map_err(io_err)? {
-                let (_, v) = item.map_err(io_err)?;
-                out.push(super::wire::decode(v.value())?);
-            }
-            Ok(out)
-        })
-        .await
+        let parts = self.wal.slots(self.key, start, end)?;
+        Self::load(parts).await?.iter().map(|b| super::wire::decode(b)).collect()
     }
 
     async fn read_vote(&mut self) -> Result<Option<VoteOf<TypeConfig>>, io::Error> {
-        self.blocking(|me| me.get_meta("vote")).await
+        self.wal.vote(self.key).map(|b| super::wire::decode(&b)).transpose()
     }
 }
 
@@ -161,23 +229,20 @@ impl RaftLogStorage<TypeConfig> for RaftLog {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
-        self.blocking(|me| {
-            let purged: Option<LogIdOf<TypeConfig>> = me.get_meta("purged")?;
-            let tx = me.db.begin_read().map_err(io_err)?;
-            let t = tx.open_table(LOG).map_err(io_err)?;
-            let last = match t.last().map_err(io_err)? {
-                Some((_, v)) => {
-                    let e: EntryOf<TypeConfig> = super::wire::decode(v.value())?;
-                    Some(e.log_id())
-                }
-                None => purged,
-            };
-            Ok(LogState {
-                last_purged_log_id: purged,
-                last_log_id: last,
-            })
+        let purged: Option<LogIdOf<TypeConfig>> =
+            self.wal.purged(self.key).map(|b| super::wire::decode(&b)).transpose()?;
+        let last = match self.wal.last(self.key)? {
+            Some(p) => {
+                let b = Self::load(vec![p]).await?;
+                let e: EntryOf<TypeConfig> = super::wire::decode(&b[0])?;
+                Some(e.log_id())
+            }
+            None => purged,
+        };
+        Ok(LogState {
+            last_purged_log_id: purged,
+            last_log_id: last,
         })
-        .await
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -185,27 +250,28 @@ impl RaftLogStorage<TypeConfig> for RaftLog {
     }
 
     async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> Result<(), io::Error> {
-        let vote = *vote;
-        self.write(move |me| me.put_meta("vote", &vote)).await
+        self.wal.save_vote(self.key, super::wire::encode(vote)?).await
     }
 
+    /// Durable with the next round of the shared log (not waited for).
     async fn save_committed(
         &mut self,
         committed: Option<LogIdOf<TypeConfig>>,
     ) -> Result<(), io::Error> {
-        self.write(move |me| me.put_meta("committed", &committed))
-            .await
+        self.wal.save_committed(self.key, super::wire::encode(&committed)?)
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogIdOf<TypeConfig>>, io::Error> {
-        self.blocking(|me| {
-            Ok(me
-                .get_meta::<Option<LogIdOf<TypeConfig>>>("committed")?
-                .flatten())
-        })
-        .await
+        Ok(self
+            .wal
+            .committed(self.key)
+            .map(|b| super::wire::decode::<Option<LogIdOf<TypeConfig>>>(&b))
+            .transpose()?
+            .flatten())
     }
 
+    /// Readable on return; `callback` runs once the round holding the
+    /// entries is flushed (shared with every other group of the node).
     async fn append<I>(
         &mut self,
         entries: I,
@@ -218,29 +284,7 @@ impl RaftLogStorage<TypeConfig> for RaftLog {
             .into_iter()
             .map(|e| Ok((e.index(), super::wire::encode(&e)?)))
             .collect::<io::Result<_>>()?;
-        let res = self
-            .write(move |me| {
-                // Immediate durability: fsync before acknowledging the append.
-                let tx = me.db.begin_write().map_err(io_err)?;
-                {
-                    let mut t = tx.open_table(LOG).map_err(io_err)?;
-                    for (i, bytes) in &encoded {
-                        t.insert(*i, bytes.as_slice()).map_err(io_err)?;
-                    }
-                }
-                tx.commit().map_err(io_err)
-            })
-            .await;
-        match res {
-            Ok(()) => {
-                callback.io_completed(Ok(()));
-                Ok(())
-            }
-            Err(e) => {
-                callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
-                Err(e)
-            }
-        }
+        self.wal.append(self.key, encoded, Box::new(move |r| callback.io_completed(r)))
     }
 
     async fn truncate_after(
@@ -248,28 +292,11 @@ impl RaftLogStorage<TypeConfig> for RaftLog {
         last_log_id: Option<LogIdOf<TypeConfig>>,
     ) -> Result<(), io::Error> {
         let from = last_log_id.map(|l| l.index() + 1).unwrap_or(0);
-        self.write(move |me| {
-            let tx = me.db.begin_write().map_err(io_err)?;
-            tx.open_table(LOG)
-                .map_err(io_err)?
-                .retain_in(from.., |_, _| false)
-                .map_err(io_err)?;
-            tx.commit().map_err(io_err)
-        })
-        .await
+        self.wal.truncate_from(self.key, from)
     }
 
     async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> Result<(), io::Error> {
-        self.write(move |me| {
-            me.put_meta("purged", &Some(log_id))?;
-            let tx = me.db.begin_write().map_err(io_err)?;
-            tx.open_table(LOG)
-                .map_err(io_err)?
-                .retain_in(..=log_id.index(), |_, _| false)
-                .map_err(io_err)?;
-            tx.commit().map_err(io_err)
-        })
-        .await
+        self.wal.purge(self.key, log_id.index(), super::wire::encode(&log_id)?)
     }
 }
 
@@ -948,14 +975,25 @@ mod tests {
         assert_eq!(applied_index(&sm_dir), Some(5), "a checkpoint is due after the interval");
     }
 
-    /// A log written by an older node (JSON entries) keeps reading after the
-    /// upgrade, with new binary entries appended after it.
-    #[tokio::test]
-    async fn the_raft_log_reads_legacy_json_entries_next_to_binary_ones() {
-        let d = tempfile::tempdir().unwrap();
-        let mut log = RaftLog::open(d.path()).unwrap();
-        let all: Vec<EntryOf<TypeConfig>> = entries(1..=6).into_iter().map(|(e, _)| e).collect();
-        let tx = log.db.begin_write().unwrap();
+    fn log_id(index: u64) -> LogIdOf<TypeConfig> {
+        LogIdOf::<TypeConfig>::new(LeaderIdOf::<TypeConfig>::new_committed(1, 1), index)
+    }
+
+    fn vote(term: u64) -> VoteOf<TypeConfig> {
+        use openraft::vote::RaftVote;
+        VoteOf::<TypeConfig>::from_leader_id(LeaderIdOf::<TypeConfig>::new_committed(term, 1), false)
+    }
+
+    fn json<T: Serialize>(v: &T) -> serde_json::Value {
+        serde_json::to_value(v).unwrap()
+    }
+
+    /// A per-group `log.redb` as written by an older version: JSON entries
+    /// first (from before the binary format), binary ones after.
+    fn write_legacy_log(dir: &Path, all: &[EntryOf<TypeConfig>]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let db = Database::create(dir.join(LEGACY_LOG)).unwrap();
+        let tx = db.begin_write().unwrap();
         {
             let mut t = tx.open_table(LOG).unwrap();
             for (n, e) in all.iter().enumerate() {
@@ -967,10 +1005,94 @@ mod tests {
                 assert_eq!(super::super::wire::is_binary(&bytes), n >= 3);
                 t.insert(e.index(), bytes.as_slice()).unwrap();
             }
+            let mut m = tx.open_table(META).unwrap();
+            m.insert("vote", serde_json::to_vec(&vote(4)).unwrap().as_slice()).unwrap();
+            m.insert("committed", serde_json::to_vec(&Some(log_id(5))).unwrap().as_slice()).unwrap();
+            m.insert("purged", serde_json::to_vec(&Some(log_id(1))).unwrap().as_slice()).unwrap();
         }
         tx.commit().unwrap();
-        let back = log.try_get_log_entries(1..=6).await.unwrap();
-        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&all).unwrap());
-        assert_eq!(log.get_log_state().await.unwrap().last_log_id.map(|l| l.index()), Some(6));
+    }
+
+    async fn check_migrated(log: &mut RaftLog, all: &[EntryOf<TypeConfig>]) {
+        let back = log.try_get_log_entries(0..100).await.unwrap();
+        assert_eq!(json(&back), json(&all[1..].to_vec()), "entries after the purge, JSON ones re-encoded");
+        let st = log.get_log_state().await.unwrap();
+        assert_eq!((st.last_purged_log_id, st.last_log_id), (Some(log_id(1)), Some(log_id(6))));
+        assert_eq!(json(&log.read_vote().await.unwrap()), json(&Some(vote(4))));
+        assert_eq!(log.read_committed().await.unwrap(), Some(log_id(5)));
+    }
+
+    /// Upgrade: a per-group redb log is moved into the shared log once and
+    /// replaced by a guard that older versions refuse to open.
+    #[tokio::test]
+    async fn a_legacy_redb_log_is_migrated_into_the_shared_log() {
+        let d = tempfile::tempdir().unwrap();
+        let (wal_dir, group_dir) = (d.path().join("raft-wal"), d.path().join("groups/2/raft"));
+        let all: Vec<EntryOf<TypeConfig>> = entries(1..=6).into_iter().map(|(e, _)| e).collect();
+        write_legacy_log(&group_dir, &all);
+        let original = std::fs::read(group_dir.join(LEGACY_LOG)).unwrap();
+        {
+            let wal = RaftWal::open(&wal_dir).unwrap();
+            let mut log = RaftLog::open(&wal, 2, &group_dir).await.unwrap();
+            check_migrated(&mut log, &all).await;
+        }
+        assert!(is_guard(&group_dir.join(LEGACY_LOG)).unwrap());
+        assert!(Database::create(group_dir.join(LEGACY_LOG)).is_err(), "an older version must not start on this data");
+
+        // Reopened: read from the shared log, not migrated again.
+        let wal = RaftWal::open(&wal_dir).unwrap();
+        let mut log = RaftLog::open(&wal, 2, &group_dir).await.unwrap();
+        check_migrated(&mut log, &all).await;
+        log.append(entries(7..=7).into_iter().map(|(e, _)| e), IOFlushed::noop()).await.unwrap();
+        log.wal.flush().await.unwrap();
+        assert_eq!(log.get_log_state().await.unwrap().last_log_id, Some(log_id(7)));
+        drop((log, wal));
+
+        // A crash before the guard replaced log.redb: the migration runs
+        // again from a reset, without duplicating or keeping entry 7.
+        std::fs::write(group_dir.join(LEGACY_LOG), &original).unwrap();
+        let wal = RaftWal::open(&wal_dir).unwrap();
+        let mut log = RaftLog::open(&wal, 2, &group_dir).await.unwrap();
+        check_migrated(&mut log, &all).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_data_is_guarded_and_a_wiped_group_starts_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let (wal_dir, group_dir) = (d.path().join("raft-wal"), d.path().join("groups/0/raft"));
+        let wal = RaftWal::open(&wal_dir).unwrap();
+        let mut log = RaftLog::open(&wal, 0, &group_dir).await.unwrap();
+        assert!(is_guard(&group_dir.join(LEGACY_LOG)).unwrap());
+        log.save_vote(&vote(3)).await.unwrap();
+        log.append(entries(1..=4).into_iter().map(|(e, _)| e), IOFlushed::noop()).await.unwrap();
+        log.wal.flush().await.unwrap();
+        // Another group of the same node shares the log but not its entries.
+        let mut other = RaftLog::open(&wal, 1, &d.path().join("groups/1/raft")).await.unwrap();
+        assert!(other.try_get_log_entries(0..100).await.unwrap().is_empty());
+        assert_eq!(other.read_vote().await.unwrap(), None);
+        // Resync: the group's data is wiped and it comes back empty.
+        std::fs::remove_dir_all(&group_dir).unwrap();
+        let mut log = RaftLog::open(&wal, 0, &group_dir).await.unwrap();
+        assert!(log.try_get_log_entries(0..100).await.unwrap().is_empty());
+        assert_eq!(log.read_vote().await.unwrap(), None);
+        assert_eq!(log.get_log_state().await.unwrap().last_log_id, None);
+    }
+
+    /// openraft's conformance suite for log storage, on the shared log.
+    #[tokio::test]
+    async fn the_shared_log_passes_the_openraft_storage_suite() {
+        struct Builder;
+        impl openraft::testing::log::StoreBuilder<TypeConfig, RaftLog, StoreStateMachine, tempfile::TempDir> for Builder {
+            async fn build(
+                &self,
+            ) -> Result<(tempfile::TempDir, RaftLog, StoreStateMachine), openraft::StorageError<TypeConfig>> {
+                let d = tempfile::tempdir().unwrap();
+                let wal = RaftWal::open(&d.path().join("raft-wal")).unwrap();
+                let log = RaftLog::open(&wal, 0, &d.path().join("raft")).await.unwrap();
+                let sm = StoreStateMachine::open(&d.path().join("raft"), lazy_stores(d.path())).unwrap();
+                Ok((d, log, sm))
+            }
+        }
+        openraft::testing::log::Suite::test_all(Builder).await.unwrap();
     }
 }

@@ -83,6 +83,7 @@
 <ul>
 <li>Os líderes são rebalanceados a cada <code>--raft-balance-interval-ms</code> (3 s), só para nós que estão em dia.</li>
 <li>A memória é limitada por <code>--raft-cache-budget-mb</code> (dividido entre os grupos) e <code>--raft-event-cache-mb</code>.</li>
+<li>Todos os grupos de um nó dividem um único log do Raft (<code>raft-wal/</code> no diretório de dados). Cada fsync cobre o que todos os grupos têm pendente, então mais grupos não significam mais fsyncs disputando o disco.</li>
 <li><code>POST /admin/groups/{g}/transfer-leader/{node}</code> move um líder manualmente.</li>
 </ul>
 <h2 id="partial-replicas">Réplicas parciais<a class="anchor" href="#partial-replicas" title="Permanent link">#</a></h2>
