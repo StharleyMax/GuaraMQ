@@ -3,9 +3,10 @@ time, writing at every mixed step.
 
 Opt-in: set GUARAMQ_OLD_BIN to the previous release's binary (for example a
 build of the last tag). Covers both directions of a mixed cluster (an old
-leader replicating to a new follower, a new leader falling back to JSON for
-an old follower), and a full restart that reads Raft logs holding JSON and
-binary entries side by side."""
+leader replicating to a new follower, a new leader falling back for an old
+follower: to JSON for a release before the binary format, to one append per
+round trip for a release before pipelined appends), and a full restart that
+reads the Raft logs the old release left."""
 
 import os
 from pathlib import Path
@@ -68,8 +69,8 @@ def test_rolling_upgrade_from_the_previous_release():
 
         # 3. The old leader goes away: a new node leads. The old node comes
         #    back on the old binary (an upgrade still in progress) and the
-        #    new leader must reach it in JSON: stop the other new node so
-        #    every commit needs the old one.
+        #    new leader must reach it in what it speaks: stop the other new
+        #    node so every commit needs the old one.
         old = leader
         old.kill()
         leader, _ = c.leader(exclude=(old,))
@@ -78,7 +79,8 @@ def test_rolling_upgrade_from_the_previous_release():
         other = next(n for n in (f1, f2) if n is not leader)
         other.kill()
         w.batch(leader)
-        assert "does not read binary frames" in leader.log(), leader.log()
+        log = leader.log()
+        assert "does not read binary frames" in log or "does not pipeline appends" in log, log
         other.start()
 
         # 4. Last node upgraded.

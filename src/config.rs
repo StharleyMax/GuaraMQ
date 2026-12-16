@@ -98,6 +98,9 @@ pub struct Config {
     pub raft_addr: String,
     pub raft_peers: String,
     pub raft_heartbeat_ms: u64,
+    /// AppendEntries batches in flight per peer and group (0 = one per
+    /// round trip).
+    pub raft_append_window: usize,
     pub raft_election_timeout_min_ms: u64,
     pub raft_election_timeout_max_ms: u64,
     pub raft_pre_vote: bool,
@@ -203,6 +206,7 @@ impl Default for Config {
             raft_addr: "0.0.0.0:7000".into(),
             raft_peers: String::new(),
             raft_heartbeat_ms: 50,
+            raft_append_window: 32,
             raft_election_timeout_min_ms: 150,
             raft_election_timeout_max_ms: 300,
             raft_pre_vote: true,
@@ -277,6 +281,7 @@ Opções (ou variáveis GUARAMQ_<NOME>, ex.: GUARAMQ_DATA_DIR):
   --raft-heartbeat-ms (50) --raft-election-timeout-min-ms/max-ms (150/300)
   --raft-pre-vote (true) --raft-snapshot-every (50000) --raft-local-mode (fs_log|embedded_kv|hybrid)
   --raft-groups (1; >1 = Multi-Raft) --raft-default-group (0) --raft-cache-budget-mb (256)
+  --raft-append-window (32; lotes AppendEntries em voo por par e grupo, 0 = um por ida e volta)
   --raft-event-cache-mb (64) --raft-balance-interval-ms (3000)
   --raft-replicas (0 = todos)       Réplicas de cada grupo Multi-Raft na criação (réplicas parciais)
   --raft-resync-check-ms (10000)    Verificação da réplica local; buraco de dados => resync automático (0 desliga)
@@ -402,6 +407,7 @@ impl Config {
                 "raft-addr" => c.raft_addr = v.clone(),
                 "raft-peers" => c.raft_peers = v.clone(),
                 "raft-heartbeat-ms" => c.raft_heartbeat_ms = num!(u64),
+                "raft-append-window" => c.raft_append_window = num!(usize),
                 "raft-election-timeout-min-ms" => c.raft_election_timeout_min_ms = num!(u64),
                 "raft-election-timeout-max-ms" => c.raft_election_timeout_max_ms = num!(u64),
                 "raft-pre-vote" => c.raft_pre_vote = num!(bool),

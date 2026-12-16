@@ -209,10 +209,25 @@ def scenario_single(seconds, producers, rust=None):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def scenario_raft(seconds, producers, groups, rust=None):
-    extra = ("--raft-groups", str(groups)) if groups > 1 else ()
+def chaos_delay(node, ms):
+    """Holds every Raft frame `node` receives for `ms` (emulated network
+    latency, see `RpcRequest::Delay`)."""
+    import socket
+    payload = json.dumps({"Delay": {"ms": ms}}).encode()
+    with socket.create_connection(("127.0.0.1", node.raft_port), timeout=3) as s:
+        s.sendall(len(payload).to_bytes(4, "big") + payload)
+        s.recv(int.from_bytes(s.recv(4), "big"))
+
+
+def scenario_raft(seconds, producers, groups, rust=None, delay_ms=0, extra=()):
+    """`delay_ms`: latency added to every Raft frame (one-way, so about the
+    round trip between nodes); `extra`: more broker options."""
+    extra = (*(("--raft-groups", str(groups)) if groups > 1 else ()), *extra)
     c = RaftCluster(3, extra=extra)
     try:
+        if delay_ms:
+            for n in c.nodes:
+                chaos_delay(n, delay_ms)
         if groups > 1:
             time.sleep(8)  # elections + leader balancing
             tags = tags_for(c.nodes[0], groups, max(1, 6 // groups))

@@ -85,6 +85,7 @@ The command line wins over the environment. `guaramq --help` prints the full lis
 | `--lease-ttl-ms` (10000) / `--lease-renew-ms` (3000) | Leader lease (PostgreSQL mode) |
 | `--raft-node-id`, `--raft-addr`, `--raft-peers` | Raft identity, address and peers (`id=raft@amqp@admin@grpc,...`) |
 | `--raft-heartbeat-ms` (50) | Raft heartbeat |
+| `--raft-append-window` (32) | AppendEntries batches in flight per follower and group (0 = one per round trip) |
 | `--raft-election-timeout-min-ms` / `-max-ms` (150 / 300) | Election timeouts |
 | `--raft-snapshot-every` (50000) | Log entries between snapshots |
 | `--raft-local-mode` (`fs_log`) | Local storage of each replica |

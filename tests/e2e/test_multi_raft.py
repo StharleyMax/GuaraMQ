@@ -440,3 +440,67 @@ def test_shared_raft_log_batches_groups_and_survives_a_full_crash():
         conn.close()
     finally:
         c.close()
+
+
+def chaos_delay(node, ms):
+    """Holds every Raft frame `node` receives for `ms` (emulated latency)."""
+    import json
+    import socket
+    payload = json.dumps({"Delay": {"ms": ms}}).encode()
+    with socket.create_connection(("127.0.0.1", node.raft_port), timeout=3) as s:
+        s.sendall(len(payload).to_bytes(4, "big") + payload)
+        n = int.from_bytes(s.recv(4), "big")
+        s.recv(n)
+
+
+def test_appends_are_pipelined_across_a_slow_network():
+    """With 10 ms of latency on every Raft frame, the leaders keep several
+    AppendEntries batches in flight per follower instead of one per round
+    trip: every confirmed event is replicated, in order, and no node falls
+    back to the sequential exchange."""
+    c = MultiCluster(3, groups=GROUPS)
+    try:
+        c.leaders()
+        for n in c.nodes:
+            chaos_delay(n, 10)
+        entry = c.nodes[0]
+        tags = {g: c.tag_for(entry, g) for g in range(GROUPS)}
+        conn = connect_retry(entry)
+        ch = conn.channel()
+        for t in tags.values():
+            declare_group(ch, t)
+        conn.close()
+
+        confirmed = {}
+
+        def producer(g, t, k):
+            cn = connect_retry(entry)
+            chn = cn.channel()
+            chn.confirm_delivery()
+            for v in range(50):
+                publish(chn, f"{{{t}}}.log", "k", f"g{g}-{k}-{v + 1}".encode(), agg=f"a{g}-{k}", expected=v)
+            confirmed[(g, k)] = 50
+            cn.close()
+
+        threads = [threading.Thread(target=producer, args=(g, t, k)) for g, t in tags.items() for k in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=120)
+        assert len(confirmed) == len(threads), confirmed
+
+        pipelined = sum(metric(n, 'broker_raft_append_streams_total{mode="pipelined"}') for n in c.nodes)
+        sequential = sum(metric(n, 'broker_raft_append_streams_total{mode="sequential"}') for n in c.nodes)
+        assert pipelined > 0 and sequential == 0, (pipelined, sequential)
+
+        for n in c.nodes:
+            chaos_delay(n, 0)
+        conn = connect_retry(entry)
+        ch = conn.channel()
+        for g, t in tags.items():
+            got = drain(ch, f"{{{t}}}.q", 200, timeout=10)
+            bodies = sorted(m[2] for m in got)
+            assert bodies == sorted(f"g{g}-{k}-{v}".encode() for k in range(4) for v in range(1, 51)), g
+        conn.close()
+    finally:
+        c.close()

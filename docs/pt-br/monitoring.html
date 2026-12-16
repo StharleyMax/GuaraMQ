@@ -144,6 +144,10 @@
 <td>Log do Raft compartilhado: fsyncs (um por rodada, para todos os grupos), appends do Raft de todos os grupos, registros e bytes gravados, segmentos apagados. Menos fsyncs que appends significa que os grupos dividem os fsyncs</td>
 </tr>
 <tr>
+<td><code>broker_raft_append_streams_total{mode}</code></td>
+<td>Streams de replicação para os seguidores: <code>pipelined</code>, ou <code>sequential</code> para peers numa versão anterior</td>
+</tr>
+<tr>
 <td><code>broker_router_forwarded_total</code>, <code>broker_router_resubscribed_total</code></td>
 <td>Roteamento do Multi-Raft</td>
 </tr>

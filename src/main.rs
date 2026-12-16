@@ -794,6 +794,7 @@ async fn run_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         peers: peers.clone(),
         book: book.clone(),
         heartbeat_ms: cfg.raft_heartbeat_ms,
+        append_window: cfg.raft_append_window,
         election_timeout_ms: (
             cfg.raft_election_timeout_min_ms,
             cfg.raft_election_timeout_max_ms,
@@ -1058,6 +1059,7 @@ async fn run_multi_raft(mut cfg: Config, sec: Security) -> Result<(), String> {
         peers: peers.clone(),
         book: book.clone(),
         heartbeat_ms: cfg.raft_heartbeat_ms,
+        append_window: cfg.raft_append_window,
         election_timeout_ms: (
             cfg.raft_election_timeout_min_ms,
             cfg.raft_election_timeout_max_ms,
