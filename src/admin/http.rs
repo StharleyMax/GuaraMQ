@@ -317,6 +317,7 @@ async fn metrics(State(b): State<Broker>) -> Response {
     crate::storage::connectors::fs_log::cold_cache::write_metrics(&mut out);
     crate::storage::io_lanes::write_metrics(&mut out);
     crate::cluster::raft_wal::write_metrics(&mut out);
+    crate::cluster::raft_pipeline::write_metrics(&mut out);
     crate::storage::connectors::fs_log::batch_cache::write_metrics(&mut out);
     crate::alloc_stats::write_metrics(&mut out);
     ([("content-type", "text/plain; version=0.0.4")], out).into_response()

@@ -341,6 +341,19 @@ that peer for the next 30 s before probing again. The server answers in the requ
 Postcard is not self-describing: enum variants are added at the end only, and any other change
 to a replicated type needs a new format version.
 
+**AppendEntries are pipelined** (`cluster/raft_pipeline.rs`, `RaftNetworkV2::stream_append`).
+openraft's default sends one batch and waits for its response, so across machines each group
+would commit at most one batch per round trip. Instead, each (peer, group) gets a connection of its
+own, switched by `AppendStream`, that carries the batches as openraft's request stream yields
+them: up to `--raft-append-window` batches (32) or 16 MiB in flight, responses back in order. On
+the follower, `Raft::stream_append` takes batch N+1 before batch N is durable, so the shared Raft
+log flushes them together. A conflict, a higher vote, a partial acknowledgement, an error or a
+response overdue by the heartbeat interval ends the stream and closes the connection; openraft
+restarts from the follower's matched index. Only a stream that ended cleanly leaves its connection
+for the next one (heartbeats are one-request streams). Peers that answer JSON, or close the
+connection on `AppendStream` (a binary release before it), get the sequential exchange; the client
+probes them again after 30 s. `--raft-append-window 0` turns pipelining off.
+
 **One Raft log per node, one `fdatasync` per round for every group** (`cluster/raft_wal.rs`).
 Every group appends its entries, truncations, purges, votes and committed ids to one sequential
 log; a single writer thread takes whatever every group has pending, writes it with one `pwrite`
@@ -569,7 +582,9 @@ floors carried by the manifest.
 - **Autoscaling:** scale on `active_aggregates` (aggregates with pending or in-flight work), never
   on message counts — an aggregate is processed by one consumer at a time.
 - **Chaos hooks:** the Raft port accepts a `Chaos` frame that blocks traffic with given peers, for
-  every group or only some groups.
+  every group or only some groups, and a `Delay` frame that holds every Raft frame the node
+  receives for some milliseconds (emulated network latency; pipelined frames are held from their
+  arrival, so delays do not add up).
 
 ---
 

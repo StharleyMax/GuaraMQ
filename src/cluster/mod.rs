@@ -10,6 +10,7 @@ pub mod local;
 pub mod metadata_group;
 pub mod proxy;
 pub mod raft_node;
+pub mod raft_pipeline;
 pub mod raft_storage;
 pub mod raft_wal;
 pub mod wire;

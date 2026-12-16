@@ -26,6 +26,7 @@ Colete `http://<broker>:8080/metrics`. As que merecem um dashboard:
 | `broker_leader_epoch` | Época de liderança atual |
 | `broker_raft_group_leader`, `broker_raft_group_term`, `broker_raft_groups_led` | Grupos Raft |
 | `broker_raft_wal_fsyncs_total`, `broker_raft_wal_appends_total`, `broker_raft_wal_records_total`, `broker_raft_wal_bytes_total`, `broker_raft_wal_segments_deleted_total` | Log do Raft compartilhado: fsyncs (um por rodada, para todos os grupos), appends do Raft de todos os grupos, registros e bytes gravados, segmentos apagados. Menos fsyncs que appends significa que os grupos dividem os fsyncs |
+| `broker_raft_append_streams_total{mode}` | Streams de replicação para os seguidores: `pipelined`, ou `sequential` para peers numa versão anterior |
 | `broker_router_forwarded_total`, `broker_router_resubscribed_total` | Roteamento do Multi-Raft |
 
 Crie alertas para `broker_queue_quarantined_aggregates > 0` e `broker_exchange_writes_blocked > 0`: os dois significam que alguém está esperando. Crie alertas também para `broker_disk_circuit_breaker_tripped` e `broker_memory_circuit_breaker_tripped`: enquanto qualquer um deles for 1, as publicações são recusadas.

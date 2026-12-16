@@ -5,9 +5,11 @@
 //! Transport: length-prefixed frames over TCP (`--raft-addr`), binary
 //! (postcard) or JSON for peers on an older version (see `cluster::wire`), every
 //! request tagged with its Raft group so one port serves all the groups of
-//! a node (Multi-Raft). The same port accepts a `Chaos` control frame that
-//! blocks traffic to/from given peers — optionally for some groups only —
-//! and the inter-node broker bus (`BusHello`, see `cluster::multi::bus`).
+//! a node (Multi-Raft). AppendEntries are pipelined on a connection of
+//! their own (see `cluster::raft_pipeline`). The same port accepts `Chaos`
+//! control frames that block traffic to/from given peers — optionally for
+//! some groups only — or delay it, and the inter-node broker bus
+//! (`BusHello`, see `cluster::multi::bus`).
 
 use super::raft_storage::{EventFetcher, LocalStores, RaftLog, StoreStateMachine};
 use super::raft_wal::RaftWal;
@@ -15,9 +17,11 @@ use crate::storage::traits::{
     AggregateSnapshot, ExchangeStorageOptions, NewEvent, QueueStateChange, StorageError,
     TopologySnapshot,
 };
+use super::raft_pipeline::{self, Pipe, Route};
 use openraft::alias::{SnapshotOf, VoteOf};
+use openraft::base::{BoxFuture, BoxStream};
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
-use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
+use openraft::network::{RPCOption, RaftNetworkFactory, stream_append_sequential, v2::RaftNetworkV2};
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
@@ -31,7 +35,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
@@ -218,6 +222,13 @@ pub(crate) enum RpcRequest {
     /// Sent in the binary format when a connection opens: a peer that
     /// answers reads binary frames; an older one closes the connection.
     Ping,
+    /// Switches the connection to pipelined appends of `group` (answered
+    /// with `Ok`; a peer on an older version closes the connection). Then
+    /// it carries only `Append` requests and their responses, in order.
+    AppendStream { from: NodeId, group: GroupId },
+    /// Chaos control: hold every Raft frame this node receives for `ms`
+    /// (emulated network latency; 0 = off).
+    Delay { ms: u64 },
 }
 
 /// Binary frames encode variant indexes: add variants at the end only.
@@ -255,12 +266,15 @@ pub struct NodeCtl {
     pub on_resync: Option<Arc<dyn Fn(GroupId) + Send + Sync>>,
 }
 
-async fn write_frame(s: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
-    s.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    s.write_all(bytes).await
+pub(super) async fn write_frame<W: AsyncWrite + Unpin>(s: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    // One write per frame: with TCP_NODELAY, one segment instead of two.
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    s.write_all(&frame).await
 }
 
-async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub(super) async fn read_frame<R: AsyncRead + Unpin>(s: &mut R) -> std::io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).await?;
     let n = u32::from_be_bytes(len) as usize;
@@ -273,11 +287,13 @@ async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 /// Chaos partitions: peers whose traffic is dropped, for every group
-/// (`None`) or for some groups only.
+/// (`None`) or for some groups only; and a delay on every Raft frame this
+/// node receives (emulated latency).
 #[derive(Debug, Default)]
 pub struct Partition {
     pub peers: HashSet<NodeId>,
     pub groups: Option<HashSet<GroupId>>,
+    pub delay: Duration,
 }
 
 impl Partition {
@@ -292,6 +308,8 @@ pub struct Network {
     pub me: NodeId,
     pub group: GroupId,
     pub blocked: Blocked,
+    /// AppendEntries batches in flight per peer (0: one per round trip).
+    pub window: usize,
 }
 
 pub struct NetClient {
@@ -302,6 +320,9 @@ pub struct NetClient {
     blocked: Blocked,
     /// Open connection and whether the peer reads binary frames on it.
     conn: Mutex<Option<(TcpStream, bool)>>,
+    /// Idle connection in pipelined append mode (`stream_append`).
+    pipe: Option<Pipe>,
+    window: usize,
 }
 
 /// How long a peer that did not read binary frames gets JSON before the
@@ -325,13 +346,15 @@ impl RaftNetworkFactory<TypeConfig> for Network {
             addr: node.raft.clone(),
             blocked: self.blocked.clone(),
             conn: Mutex::new(None),
+            pipe: None,
+            window: self.window,
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct NetErr(String);
+pub(super) struct NetErr(pub String);
 
 impl NetClient {
     /// Opens a connection and finds out whether the peer reads binary
@@ -365,6 +388,34 @@ impl NetClient {
                 Ok((open().await?, false))
             }
         }
+    }
+
+    /// A connection in pipelined append mode: the idle one, or a new one.
+    /// `None`: the peer does not pipeline (JSON, or an older binary
+    /// version), use the sequential exchange.
+    async fn open_pipe(&mut self) -> Result<Option<Pipe>, NetErr> {
+        if self.blocked.read().unwrap().blocks(self.target, self.group) {
+            return Err(NetErr("partitioned (chaos)".into()));
+        }
+        if self.window == 0 {
+            return Ok(None);
+        }
+        if let Some(p) = self.pipe.take() {
+            return Ok(Some(p));
+        }
+        if raft_pipeline::sequential_peer(&self.addr) {
+            return Ok(None);
+        }
+        let (s, binary) = self.connect().await?;
+        if !binary {
+            return Ok(None);
+        }
+        raft_pipeline::hello(s, &self.addr, self.me, self.group).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn blocked(&self) -> &Blocked {
+        &self.blocked
     }
 
     async fn call(&self, req: &RpcRequest, ttl: Duration) -> Result<RpcResponse, NetErr> {
@@ -408,6 +459,39 @@ fn unreachable<E: std::error::Error + 'static>(e: &E) -> RPCError<TypeConfig> {
 
 impl RaftNetworkV2<TypeConfig> for NetClient {
     type SnapshotData = Cursor<Vec<u8>>;
+
+    /// Pipelined (see `cluster::raft_pipeline`); sequential with peers on
+    /// an older version.
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        option: RPCOption,
+    ) -> BoxFuture<'s, Result<BoxStream<'s, Result<AppendResult<TypeConfig>, RPCError<TypeConfig>>>, RPCError<TypeConfig>>>
+    where
+        S: futures::Stream<Item = AppendEntriesRequest<TypeConfig>> + Send + Unpin + 'static,
+    {
+        Box::pin(async move {
+            let ttl = option.hard_ttl();
+            match tokio::time::timeout(ttl, self.open_pipe()).await {
+                Ok(Ok(Some(pipe))) => {
+                    let route = Route {
+                        me: self.me,
+                        target: self.target,
+                        group: self.group,
+                        blocked: self.blocked.clone(),
+                        window: self.window,
+                    };
+                    Ok(raft_pipeline::stream(&mut self.pipe, pipe, input, route, ttl))
+                }
+                Ok(Ok(None)) => {
+                    raft_pipeline::count_sequential();
+                    stream_append_sequential(self, input, option).await
+                }
+                Ok(Err(e)) => Err(unreachable(&e)),
+                Err(_) => Err(unreachable(&NetErr("raft append stream: connect timeout".into()))),
+            }
+        })
+    }
 
     async fn append_entries(
         &mut self,
@@ -577,7 +661,7 @@ pub async fn serve_groups(
                     | RpcRequest::PreVote { from, group, .. }
                     | RpcRequest::Snapshot { from, group, .. }
                     | RpcRequest::TransferLeader { from, group, .. } => (Some(*from), *group),
-                    RpcRequest::Chaos { .. } | RpcRequest::Ping => (None, 0),
+                    RpcRequest::Chaos { .. } | RpcRequest::Delay { .. } | RpcRequest::Ping => (None, 0),
                     RpcRequest::Join { from, group, .. } | RpcRequest::Leave { from, group } => (Some(*from), *group),
                     RpcRequest::Resync { group }
                     | RpcRequest::LeaderOf { group }
@@ -589,6 +673,23 @@ pub async fn serve_groups(
                         if let Some(bus) = &bus {
                             bus(*from, s);
                         }
+                        return;
+                    }
+                    RpcRequest::AppendStream { from, group } => {
+                        if !binary || blocked.read().unwrap().blocks(*from, *group) {
+                            return;
+                        }
+                        let raft = groups.read().unwrap().get(group).cloned();
+                        let resp = match &raft {
+                            Some(_) => RpcResponse::Ok,
+                            None => RpcResponse::Err(format!("unknown raft group {group}")),
+                        };
+                        let Ok(out) = super::wire::encode(&resp) else { return };
+                        if write_frame(&mut s, &out).await.is_err() {
+                            return;
+                        }
+                        let Some(raft) = raft else { continue };
+                        raft_pipeline::serve(s, raft, *from, *group, blocked).await;
                         return;
                     }
                     RpcRequest::Fetch {
@@ -643,15 +744,25 @@ pub async fn serve_groups(
                 {
                     return; // partitioned: drop the connection silently
                 }
+                if from.is_some() {
+                    let delay = blocked.read().unwrap().delay;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
                 let raft = groups.read().unwrap().get(&group).cloned();
                 let resp = match (req, raft) {
                     (RpcRequest::Ping, _) => RpcResponse::Ok,
                     (RpcRequest::Chaos { block, groups: only }, _) => {
                         tracing::warn!(?block, ?only, "CHAOS: raft traffic blocked for peers");
-                        *blocked.write().unwrap() = Partition {
-                            peers: block.into_iter().collect(),
-                            groups: only.map(|g| g.into_iter().collect()),
-                        };
+                        let mut p = blocked.write().unwrap();
+                        p.peers = block.into_iter().collect();
+                        p.groups = only.map(|g| g.into_iter().collect());
+                        RpcResponse::Ok
+                    }
+                    (RpcRequest::Delay { ms }, _) => {
+                        tracing::warn!(ms, "CHAOS: raft frames received are delayed");
+                        blocked.write().unwrap().delay = Duration::from_millis(ms);
                         RpcResponse::Ok
                     }
                     (_, None) => RpcResponse::Err(format!("unknown raft group {group}")),
@@ -730,7 +841,13 @@ pub async fn serve_groups(
                         let member = m.membership_config.membership().get_node(&ctl.me).is_some();
                         RpcResponse::Leader(if member { m.current_leader } else { None })
                     }
-                    (RpcRequest::BusHello { .. } | RpcRequest::Fetch { .. } | RpcRequest::LogFloor { .. }, _) => {
+                    (
+                        RpcRequest::BusHello { .. }
+                        | RpcRequest::Fetch { .. }
+                        | RpcRequest::LogFloor { .. }
+                        | RpcRequest::AppendStream { .. },
+                        _,
+                    ) => {
                         unreachable!()
                     }
                 };
@@ -765,6 +882,8 @@ pub struct RaftSettings {
     pub book: crate::cluster::membership::PeerBook,
     /// `raft_heartbeat_ms`.
     pub heartbeat_ms: u64,
+    /// `raft_append_window` (0: no pipelining).
+    pub append_window: usize,
     /// `raft_election_timeout_ms` (min, max).
     pub election_timeout_ms: (u64, u64),
     /// `raft_pre_vote` (mandatory: true).
@@ -825,6 +944,7 @@ pub async fn start_group(
         me: settings.node_id,
         group,
         blocked,
+        window: settings.append_window,
     };
     let raft = Raft::new(settings.node_id, config, network, log, sm)
         .await

@@ -1,4 +1,4 @@
-<!-- source: 889b346ba480 -->
+<!-- source: 158ee3c75f4f -->
 # Raft {#raft}
 
 Um cluster de 3 ou 5 nós, cada um com o próprio armazenamento local, replicado com Raft. Sem banco de dados externo.
@@ -33,6 +33,7 @@ curl localhost:8081/admin/cluster        # {"leader_node_id": "1", "leader_epoch
 - **Fail-stop ao perder a liderança.** Um líder que perde o seu termo sai (código 75) e volta como seguidor. Deixe o seu supervisor reiniciá-lo.
 - **Um fsync por rodada, no log do Raft.** Todos os grupos Raft de um nó gravam num único log compartilhado, e cada fsync torna durável o que todos eles têm pendente. Cada nó aplica as escritas aos próprios logs de exchange e estado das filas sem esperar o disco, e as torna duráveis num checkpoint a cada segundo. Depois de uma queda, ele reaplica o log do Raft a partir do último checkpoint, então nada confirmado se perde.
 - **Log e RPCs binários, atualizados no lugar.** O log do Raft e as mensagens entre os nós são binários. Um nó novo ainda lê um log gravado por um mais antigo e fala JSON com os peers que ainda não foram atualizados, então você pode atualizar [um nó por vez](releases.html). Voltar para a versão anterior não é possível: depois que um nó roda uma versão com o log do Raft compartilhado, um binário mais antigo se recusa a iniciar com os dados dele. Faça um [backup](backup.html) antes.
+- **A replicação não espera uma ida e volta por lote.** O líder mantém até 32 lotes em voo para cada seguidor e grupo, então uma rede com um milissegundo de latência entre os nós não limita os commits a um lote por ida e volta. Peers numa versão anterior recebem um lote por ida e volta, como antes.
 - **Seguidores atrasados alcançam por snapshot.** Os snapshots levam um manifesto (topologia, estado das filas, cabeças dos logs), nunca os eventos. O nó atrasado puxa dos outros só os eventos que faltam, em blocos.
 - **A retenção é replicada.** Todas as réplicas apagam o mesmo intervalo.
 
@@ -42,6 +43,7 @@ curl localhost:8081/admin/cluster        # {"leader_node_id": "1", "leader_epoch
 |---|---|
 | `--raft-heartbeat-ms` | 50 |
 | `--raft-election-timeout-min-ms` / `-max-ms` | 150 / 300 |
+| `--raft-append-window` | 32 lotes em voo por seguidor e grupo (0 = um por ida e volta) |
 | `--raft-snapshot-every` | 50000 entradas |
 | `--raft-local-mode` | `fs_log` (também `embedded_kv`, `hybrid`) |
 
